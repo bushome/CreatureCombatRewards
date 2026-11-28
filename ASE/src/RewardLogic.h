@@ -52,11 +52,6 @@ namespace CombatRewards
 		return text.size() >= suffix.size() && text.substr(text.size() - suffix.size()) == suffix;
 	}
 
-	inline bool StartsWith(std::string_view text, std::string_view prefix)
-	{
-		return text.size() >= prefix.size() && text.substr(0, prefix.size()) == prefix;
-	}
-
 	/**
 	 * \brief Wildcard match. '*' matches any run of characters (including none), '?' matches exactly one.
 	 * Both arguments are expected to be lower-cased already.
@@ -247,11 +242,6 @@ namespace CombatRewards
 
 	namespace detail
 	{
-		inline const char* JsonTypeName(const nlohmann::json& value)
-		{
-			return value.type_name();
-		}
-
 		template <typename T>
 		T ReadValue(const nlohmann::json& object, const char* key, T fallback, const std::string& where)
 		{
@@ -265,7 +255,7 @@ namespace CombatRewards
 			}
 			catch (const nlohmann::json::exception&)
 			{
-				throw std::runtime_error(where + "\"" + key + "\" has the wrong type (found " + JsonTypeName(*it) + ")");
+				throw std::runtime_error(where + "\"" + key + "\" has the wrong type (found " + it->type_name() + ")");
 			}
 		}
 
@@ -275,7 +265,7 @@ namespace CombatRewards
 			if (it == object.end() || it->is_null())
 				return fallback;
 			if (!it->is_number_integer())
-				throw std::runtime_error(where + "\"" + key + "\" must be a whole number (found " + JsonTypeName(*it) + ")");
+				throw std::runtime_error(where + "\"" + key + "\" must be a whole number (found " + it->type_name() + ")");
 			return it->get<int>();
 		}
 
@@ -296,7 +286,7 @@ namespace CombatRewards
 			for (const auto& entry : list)
 			{
 				if (!entry.is_string())
-					throw std::runtime_error(where + "every entry must be a text string (found " + JsonTypeName(entry) + ")");
+					throw std::runtime_error(where + "every entry must be a text string (found " + entry.type_name() + ")");
 
 				CreaturePattern pattern = MakePattern(entry.get<std::string>());
 				if (!pattern.lowered.empty())
@@ -341,13 +331,13 @@ namespace CombatRewards
 
 		// --- Notifications ---
 		const auto& notify = ReadSection(root, "Notifications", false, empty_object, "");
-		auto& n = settings.notifications;
-		n.enabled = ReadValue<bool>(notify, "Enabled", n.enabled, "Notifications: ");
-		n.use_chat = ReadValue<bool>(notify, "UseChat", n.use_chat, "Notifications: ");
-		n.sender = ReadValue<std::string>(notify, "Sender", n.sender, "Notifications: ");
-		n.message = ReadValue<std::string>(notify, "Message", n.message, "Notifications: ");
-		n.display_time = ReadValue<float>(notify, "DisplayTime", n.display_time, "Notifications: ");
-		n.text_scale = ReadValue<float>(notify, "TextScale", n.text_scale, "Notifications: ");
+		auto& notifications = settings.notifications;
+		notifications.enabled = ReadValue<bool>(notify, "Enabled", notifications.enabled, "Notifications: ");
+		notifications.use_chat = ReadValue<bool>(notify, "UseChat", notifications.use_chat, "Notifications: ");
+		notifications.sender = ReadValue<std::string>(notify, "Sender", notifications.sender, "Notifications: ");
+		notifications.message = ReadValue<std::string>(notify, "Message", notifications.message, "Notifications: ");
+		notifications.display_time = ReadValue<float>(notify, "DisplayTime", notifications.display_time, "Notifications: ");
+		notifications.text_scale = ReadValue<float>(notify, "TextScale", notifications.text_scale, "Notifications: ");
 
 		// --- CreatureTypes ---
 		const auto& types = ReadSection(root, "CreatureTypes", true, empty_array, "");
@@ -510,6 +500,33 @@ namespace CombatRewards
 			}
 			return nullptr;
 		}
+
+		template <typename MatchAtLevel>
+		Classification ClassifyBy(const Settings& settings, const CreatureInfo& creature, MatchAtLevel match_at_level)
+		{
+			const size_t levels = creature.class_chain.empty() ? 1 : creature.class_chain.size();
+			for (size_t level = 0; level < levels; ++level)
+			{
+				Identity identity;
+				if (level < creature.class_chain.size())
+					identity.class_name = NormalizeClassName(creature.class_chain[level]);
+
+				if (level == 0)
+				{
+					identity.name_tag = ToLower(Trim(creature.name_tag));
+					identity.path = NormalizeBlueprintPath(creature.blueprint);
+				}
+
+				Classification match = match_at_level(identity);
+				if (match.kind != MatchKind::None)
+					return match;
+			}
+
+			const int fallback = creature.is_carnivore ? settings.fallback_carnivore_type : settings.fallback_herbivore_type;
+			if (fallback >= 0 && fallback < static_cast<int>(settings.creature_types.size()))
+				return { MatchKind::Fallback, fallback, {} };
+			return {};
+		}
 	} // namespace detail
 
 	/**
@@ -522,48 +539,18 @@ namespace CombatRewards
 	 */
 	inline Classification Classify(const Settings& settings, const CreatureInfo& creature)
 	{
-		Classification result;
-
-		const size_t levels = creature.class_chain.empty() ? 1 : creature.class_chain.size();
-		for (size_t level = 0; level < levels; ++level)
+		return detail::ClassifyBy(settings, creature, [&settings](const detail::Identity& identity) -> Classification
 		{
-			detail::Identity id;
-			if (level < creature.class_chain.size())
-				id.class_name = NormalizeClassName(creature.class_chain[level]);
-
-			if (level == 0)
-			{
-				id.name_tag = ToLower(Trim(creature.name_tag));
-				id.path = NormalizeBlueprintPath(creature.blueprint);
-			}
-
-			if (const auto* match = detail::FindMatch(settings.excluded, id))
-			{
-				result.kind = MatchKind::Excluded;
-				result.matched_entry = match->raw;
-				return result;
-			}
+			if (const auto* match = detail::FindMatch(settings.excluded, identity))
+				return { MatchKind::Excluded, -1, match->raw };
 
 			for (size_t i = 0; i < settings.creature_types.size(); ++i)
 			{
-				if (const auto* match = detail::FindMatch(settings.creature_types[i].creatures, id))
-				{
-					result.kind = MatchKind::Listed;
-					result.type_index = static_cast<int>(i);
-					result.matched_entry = match->raw;
-					return result;
-				}
+				if (const auto* match = detail::FindMatch(settings.creature_types[i].creatures, identity))
+					return { MatchKind::Listed, static_cast<int>(i), match->raw };
 			}
-		}
-
-		const int fallback = creature.is_carnivore ? settings.fallback_carnivore_type : settings.fallback_herbivore_type;
-		if (fallback >= 0 && fallback < static_cast<int>(settings.creature_types.size()))
-		{
-			result.kind = MatchKind::Fallback;
-			result.type_index = fallback;
-		}
-
-		return result;
+			return {};
+		});
 	}
 
 	/**
@@ -597,21 +584,104 @@ namespace CombatRewards
 		int points = 0;
 	};
 
+	namespace detail
+	{
+		inline Reward RewardFor(const Settings& settings, Classification classification, int level)
+		{
+			int points = 0;
+			if (classification.type_index >= 0)
+			{
+				const auto& type = settings.creature_types[static_cast<size_t>(classification.type_index)];
+				points = ApplyMultiplier(BasePointsForLevel(type, level), settings.points_multiplier);
+			}
+			return { std::move(classification), points };
+		}
+
+		class RewardRules
+		{
+		public:
+			RewardRules() = default;
+
+			explicit RewardRules(Settings settings) : settings_(std::move(settings))
+			{
+				size_t order = 0;
+				const auto add_patterns = [&](const std::vector<CreaturePattern>& patterns, MatchKind kind, int type_index)
+				{
+					for (const CreaturePattern& pattern : patterns)
+					{
+						RankedMatch match{ order++, { kind, type_index, pattern.raw } };
+						if (pattern.has_wildcard)
+							wildcards_.emplace_back(pattern, std::move(match));
+						else
+							(pattern.is_path ? paths_ : names_).try_emplace(pattern.lowered, std::move(match));
+						uses_blueprint_path_ = uses_blueprint_path_ || pattern.is_path;
+					}
+				};
+				add_patterns(settings_.excluded, MatchKind::Excluded, -1);
+				for (size_t i = 0; i < settings_.creature_types.size(); ++i)
+					add_patterns(settings_.creature_types[i].creatures, MatchKind::Listed, static_cast<int>(i));
+			}
+
+			const Settings& GetSettings() const { return settings_; }
+			bool UsesBlueprintPath() const { return uses_blueprint_path_; }
+
+			Reward Evaluate(const CreatureInfo& creature) const
+			{
+				return RewardFor(settings_, ClassifyBy(settings_, creature, [this](const Identity& identity)
+				{
+					return MatchAtLevel(identity);
+				}), creature.level);
+			}
+
+		private:
+			struct RankedMatch
+			{
+				size_t order;
+				Classification classification;
+			};
+
+			using ExactMatches = std::unordered_map<std::string, RankedMatch>;
+
+			Classification MatchAtLevel(const Identity& identity) const
+			{
+				const RankedMatch* winner = nullptr;
+				const auto consider = [&winner](const ExactMatches& matches, const std::string& key)
+				{
+					const auto found = matches.find(key);
+					if (found != matches.end() && (winner == nullptr || found->second.order < winner->order))
+						winner = &found->second;
+				};
+				consider(names_, identity.class_name);
+				if (!identity.name_tag.empty())
+					consider(names_, identity.name_tag);
+				if (!identity.path.empty())
+					consider(paths_, identity.path);
+
+				// Exact and wildcard entries compete in the original order, including across types.
+				for (const auto& [pattern, match] : wildcards_)
+				{
+					if (winner != nullptr && match.order >= winner->order)
+						break;
+					if (Matches(pattern, identity))
+						return match.classification;
+				}
+				return winner != nullptr ? winner->classification : Classification{};
+			}
+
+			Settings settings_;
+			ExactMatches names_;
+			ExactMatches paths_;
+			std::vector<std::pair<CreaturePattern, RankedMatch>> wildcards_;
+			bool uses_blueprint_path_ = false;
+		};
+	} // namespace detail
+
 	/**
 	 * \brief Full decision for one kill: which type the creature falls under and what it pays.
 	 */
 	inline Reward Evaluate(const Settings& settings, const CreatureInfo& creature)
 	{
-		Reward reward;
-		reward.classification = Classify(settings, creature);
-
-		if (reward.classification.type_index >= 0)
-		{
-			const auto& type = settings.creature_types[static_cast<size_t>(reward.classification.type_index)];
-			reward.points = ApplyMultiplier(BasePointsForLevel(type, creature.level), settings.points_multiplier);
-		}
-
-		return reward;
+		return detail::RewardFor(settings, Classify(settings, creature), creature.level);
 	}
 
 	inline const char* MatchKindName(MatchKind kind)

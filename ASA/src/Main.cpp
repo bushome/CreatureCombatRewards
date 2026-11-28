@@ -35,7 +35,7 @@ namespace
 	// How often (seconds) to repeat the "ArkShop is not available" warning while points are waiting.
 	constexpr int kShopWarningInterval = 60;
 
-	Settings g_settings;
+	CombatRewards::detail::RewardRules g_reward_rules;
 	PendingPayouts g_pending;
 	int g_seconds_since_payout = 0;
 	int g_shop_warning_cooldown = 0;
@@ -85,7 +85,8 @@ namespace
 	{
 		try
 		{
-			Settings loaded = LoadSettings();
+			CombatRewards::detail::RewardRules loaded_rules(LoadSettings());
+			const Settings& loaded = loaded_rules.GetSettings();
 
 			for (const std::string& warning : loaded.warnings)
 				Log::GetLog()->warn("Config: {}", warning);
@@ -93,7 +94,7 @@ namespace
 			Log::GetLog()->info("Config loaded: {} creature type(s), {} excluded entr(ies), payout every {}s, multiplier x{}",
 				loaded.creature_types.size(), loaded.excluded.size(), loaded.payout_interval_seconds, loaded.points_multiplier);
 
-			g_settings = std::move(loaded);
+			g_reward_rules = std::move(loaded_rules);
 			return true;
 		}
 		catch (const std::exception& exception)
@@ -144,7 +145,8 @@ namespace
 		if (g_shop_warning_cooldown > 0)
 			--g_shop_warning_cooldown;
 
-		const int interval = g_settings.payout_interval_seconds > 0 ? g_settings.payout_interval_seconds : 1;
+		const int payout_interval = g_reward_rules.GetSettings().payout_interval_seconds;
+		const int interval = payout_interval > 0 ? payout_interval : 1;
 		if (++g_seconds_since_payout < interval)
 			return;
 
@@ -229,7 +231,8 @@ namespace
 			return MakeRecipient(static_cast<AShooterPlayerController*>(killer), false);
 		}
 
-		if (!g_settings.reward_unridden_tame_kills)
+		const Settings& settings = g_reward_rules.GetSettings();
+		if (!settings.reward_unridden_tame_kills)
 			return std::nullopt;
 
 		// Otherwise: was it an unridden tame? Credit the closest living tribe member in range.
@@ -247,7 +250,7 @@ namespace
 		if (team < kFirstPlayerTeam)
 			return std::nullopt;
 
-		return MakeRecipient(FindNearestTeamMember(team, victim->GetLocation(), g_settings.tame_kill_max_distance), true);
+		return MakeRecipient(FindNearestTeamMember(team, victim->GetLocation(), settings.tame_kill_max_distance), true);
 	}
 
 	CreatureInfo DescribeCreature(APrimalDinoCharacter* dino)
@@ -271,7 +274,8 @@ namespace
 		if (info.name_tag == "None")
 			info.name_tag.clear();
 
-		info.blueprint = AsaApi::IApiUtils::GetBlueprint(dino).ToString();
+		if (g_reward_rules.UsesBlueprintPath())
+			info.blueprint = AsaApi::IApiUtils::GetBlueprint(dino).ToString();
 		info.is_carnivore = dino->bIsCarnivore()();
 
 		if (UPrimalCharacterStatusComponent* status = dino->MyCharacterStatusComponentField())
@@ -305,7 +309,7 @@ namespace
 		PendingKill kill;
 		kill.recipient = std::move(*recipient);
 		kill.creature = DescribeCreature(victim);
-		kill.reward = Evaluate(g_settings, kill.creature);
+		kill.reward = g_reward_rules.Evaluate(kill.creature);
 		kill.creature_name = ToUtf8(victim->DescriptiveNameField());
 		return kill;
 	}
@@ -314,11 +318,12 @@ namespace
 	{
 		static const std::string none = "-";
 
+		const auto& creature_types = g_reward_rules.GetSettings().creature_types;
 		const int index = reward.classification.type_index;
-		if (index < 0 || index >= static_cast<int>(g_settings.creature_types.size()))
+		if (index < 0 || index >= static_cast<int>(creature_types.size()))
 			return none;
 
-		return g_settings.creature_types[static_cast<size_t>(index)].name;
+		return creature_types[static_cast<size_t>(index)].name;
 	}
 
 	void LogKill(const PendingKill& kill)
@@ -345,7 +350,7 @@ namespace
 
 	void Notify(const PendingKill& kill)
 	{
-		const NotificationSettings& notify = g_settings.notifications;
+		const NotificationSettings& notify = g_reward_rules.GetSettings().notifications;
 		if (!notify.enabled || kill.recipient.controller == nullptr)
 			return;
 
@@ -375,7 +380,7 @@ namespace
 	 */
 	void CommitKill(const PendingKill& kill)
 	{
-		if (g_settings.log_kills)
+		if (g_reward_rules.GetSettings().log_kills)
 			LogKill(kill);
 
 		if (kill.reward.points <= 0)
@@ -384,7 +389,7 @@ namespace
 		g_pending.Add(kill.recipient.eos_id, kill.reward.points);
 		Notify(kill);
 
-		if (g_settings.payout_interval_seconds == 0)
+		if (g_reward_rules.GetSettings().payout_interval_seconds == 0)
 			FlushPayouts();
 	}
 

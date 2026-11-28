@@ -44,10 +44,7 @@ namespace CombatRewards::Shop
 
 		const HMODULE module = GetModuleHandleA(kShopModule);
 		if (module == nullptr)
-		{
-			api.status = Status::ShopNotLoaded;
 			return api;
-		}
 
 		// Cast through void* so MSVC does not flag the FARPROC -> typed function pointer conversion (C4191).
 		api.add_points = reinterpret_cast<AddPointsFn>(reinterpret_cast<void*>(GetProcAddress(module, kAddPointsSymbol)));
