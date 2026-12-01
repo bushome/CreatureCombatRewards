@@ -1,6 +1,6 @@
 # CreatureCombatRewards (ASA)
 
-An [AsaApi](https://github.com/ArkServerApi/AsaApi) plugin for ARK: Survival Ascended servers. Players earn
+An [AsaApi](https://github.com/bushome/AsaApi) plugin for ARK: Survival Ascended servers. Players earn
 ArkShop points for killing wild creatures. How much a kill pays depends on the **creature type** it falls
 under (for example *Aggressive* or *Threatening*) and the creature's **level**. Passive creatures can be
 excluded so they never pay.
@@ -34,7 +34,7 @@ git submodule update --init --recursive
 ```
 
 1. Build `extern\AsaApi\AsaApi.sln` (**Release / x64**) so `AsaApi.lib` lands in `extern\AsaApi\out_lib\`,
-   or copy `AsaApi.lib` there from the `Lib` folder of the AsaApi release zip your servers run.
+   or copy `AsaApi.lib` there from the [AsaApi release](https://github.com/bushome/AsaApi/releases).
 2. Open `CreatureCombatRewards.sln`, select **Release / x64**, build.
 
 `fmt` comes from vcpkg through the manifest in `vcpkg.json` (Visual Studio's bundled vcpkg; triplet

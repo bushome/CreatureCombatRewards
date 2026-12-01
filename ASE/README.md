@@ -1,6 +1,6 @@
 # CreatureCombatRewards (ASE)
 
-An [ArkServerApi](https://github.com/ArkServerApi/AseApi) plugin for ARK: Survival Evolved servers. Players earn
+An [AseApi](https://github.com/bushome/AseApi) plugin for ARK: Survival Evolved servers. Players earn
 ArkShop points for killing wild creatures. How much a kill pays depends on the **creature type** it falls
 under (for example *Aggressive* or *Threatening*) and the creature's **level**. Passive creatures can be
 excluded so they never pay.
@@ -27,7 +27,7 @@ The ARK: Survival Ascended build lives in `..\ASA`.
 
 Requirements: Visual Studio 2026 with the "Desktop development with C++" workload (v145 toolset), and Git.
 
-ArkServerApi is a git submodule at `extern\AseApi`. After cloning the repository:
+AseApi is a git submodule at `extern\AseApi`. After cloning the repository:
 
 ```
 git submodule update --init --recursive
@@ -262,4 +262,4 @@ logic_tests.exe configs\config.commented.json --shipped
 | `configs\config.commented.json` | The same configuration with every setting and creature entry explained. Not read by the plugin. |
 | `configs\PluginInfo.json` | Plugin metadata read by ArkApi. |
 | `tests\logic_tests.cpp` | Stand-alone tests for `RewardLogic.h` and the shipped config. |
-| `extern\AseApi` | ArkServerApi submodule the plugin builds against. |
+| `extern\AseApi` | AseApi submodule the plugin builds against. |
