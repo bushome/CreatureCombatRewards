@@ -16,7 +16,11 @@
 #include "Logger/Logger.h"
 #include "Tools.h"
 
+#include <algorithm>
+#include <array>
+#include <atomic>
 #include <fstream>
+#include <unordered_map>
 #include <optional>
 #include <string>
 
@@ -34,6 +38,7 @@ namespace
 	const char* const kHookDie = "APrimalDinoCharacter.Die";
 	const char* const kReloadCommand = "CreatureCombatRewards.Reload";
 	const char* const kTimerId = "CreatureCombatRewards.Payout";
+	const char* const kKillTick = "CreatureCombatRewards.Kills";
 
 	// Player and tribe teams start at 50000; anything below is a wild creature.
 	constexpr int kFirstPlayerTeam = 50000;
@@ -46,6 +51,8 @@ namespace
 	int g_seconds_since_payout = 0;
 	int g_shop_warning_cooldown = 0;
 	bool g_hook_installed = false;
+	std::atomic<DWORD> g_game_thread{0};
+	void FlushKills();
 
 	// ------------------------------------------------------------------------------------------
 	// Text helpers
@@ -100,6 +107,7 @@ namespace
 			Log::GetLog()->info("Config loaded: {} creature type(s), {} excluded entr(ies), payout every {}s, multiplier x{}",
 				loaded.creature_types.size(), loaded.excluded.size(), loaded.payout_interval_seconds, loaded.points_multiplier);
 
+			FlushKills();
 			g_reward_rules = std::move(loaded_rules);
 			return true;
 		}
@@ -167,8 +175,7 @@ namespace
 
 	struct Recipient
 	{
-		AShooterPlayerController* controller = nullptr;
-		std::string player_id;
+		uint64 player_id = 0;
 		bool via_tame = false;
 	};
 
@@ -185,17 +192,12 @@ namespace
 		if (controller == nullptr)
 			return std::nullopt;
 
-		Recipient recipient;
-		recipient.controller = controller;
-		// The payout queue is keyed by string; on ASE the key is the player's Steam ID in decimal.
+		// Keep the native numeric Steam ID until the queued kill is processed.
 		const uint64 steam_id = ArkApi::IApiUtils::GetSteamIdFromController(controller);
 		if (steam_id == 0)
 			return std::nullopt;
 
-		recipient.player_id = std::to_string(steam_id);
-		recipient.via_tame = via_tame;
-
-		return recipient;
+		return Recipient{steam_id, via_tame};
 	}
 
 	AShooterPlayerController* FindNearestTeamMember(int team, const FVector& location, double max_distance)
@@ -266,64 +268,73 @@ namespace
 		return MakeRecipient(FindNearestTeamMember(team, root->RelativeLocationField(), settings.tame_kill_max_distance), true);
 	}
 
-	CreatureInfo DescribeCreature(APrimalDinoCharacter* dino)
+	struct KillSnapshot
 	{
-		CreatureInfo info;
+		Recipient recipient;
+		TWeakObjectPtr<UClass> type;
+		FName tag;
+		bool carnivore = false;
+		int level = 0;
+		std::array<wchar_t, 256> display_name{};
+		FString long_display_name;
+	};
 
-		// Walk up the blueprint inheritance chain: MegaRex_Character_BP_C -> Rex_Character_BP_C -> ...
-		// and stop at the first native (C++) class, whose name has no "_C" suffix.
+	struct CachedCreature
+	{
+		TWeakObjectPtr<UClass> type;
+		CreatureInfo identity;
+	};
+
+	std::unordered_map<UClass*, CachedCreature> g_creatures;
+	std::vector<KillSnapshot> g_kills;
+	std::vector<KillSnapshot> g_processing_kills;
+
+	const CreatureInfo& DescribeClass(UClass* type)
+	{
+		auto& entry = g_creatures[type];
+		if (entry.type.Get() == type)
+			return entry.identity;
+
+		entry = {};
+		entry.identity.class_chain.reserve(16);
 		int depth = 0;
-		for (UStruct* current = dino->ClassField(); current != nullptr && depth < 16;
+		for (UStruct* current = type; current != nullptr && depth < 16;
 			current = current->SuperStructField(), ++depth)
 		{
 			std::string name = current->NameField().ToString().ToString();
 			if (depth > 0 && !EndsWith(name, "_C"))
 				break;
-
-			info.class_chain.push_back(std::move(name));
+			entry.identity.class_chain.push_back(std::move(name));
 		}
-
-		info.name_tag = dino->DinoNameTagField().ToString().ToString();
-		if (info.name_tag == "None")
-			info.name_tag.clear();
-
-		if (g_reward_rules.UsesBlueprintPath())
-			info.blueprint = ArkApi::IApiUtils::GetBlueprint(dino).ToString();
-		info.is_carnivore = dino->bIsCarnivore()();
-
-		if (UPrimalCharacterStatusComponent* status = dino->MyCharacterStatusComponentField())
-			info.level = status->BaseCharacterLevelField() + status->ExtraCharacterLevelField();
-
-		return info;
+		entry.identity.blueprint = ArkApi::IApiUtils::GetClassBlueprint(type).ToString();
+		entry.type = GetWeakReference(type);
+		return entry.identity;
 	}
 
-	/**
-	 * \brief Called before the game processes the death. Returns the details of a kill that could
-	 * pay out, or nothing if this death is not a player killing a wild creature.
-	 */
-	std::optional<PendingKill> PrepareKill(APrimalDinoCharacter* victim, AController* killer, AActor* damage_causer)
+	std::optional<KillSnapshot> CaptureKill(APrimalDinoCharacter* victim, AController* killer, AActor* damage_causer)
 	{
-		if (victim == nullptr || (killer == nullptr && damage_causer == nullptr))
+		if (!victim || (!killer && !damage_causer) || victim->TargetingTeamField() >= kFirstPlayerTeam || victim->bIsDead()())
 			return std::nullopt;
-
-		// Only wild creatures pay out; tamed and claimed ones never do.
-		if (victim->TargetingTeamField() >= kFirstPlayerTeam)
-			return std::nullopt;
-
-		// Already a corpse (the game can call Die more than once). bIsDead is only set inside Die,
-		// so it is still false for the death that counts.
-		if (victim->bIsDead()())
-			return std::nullopt;
-
-		std::optional<Recipient> recipient = FindRecipient(victim, killer, damage_causer);
+		const auto recipient = FindRecipient(victim, killer, damage_causer);
 		if (!recipient)
 			return std::nullopt;
 
-		PendingKill kill;
-		kill.recipient = std::move(*recipient);
-		kill.creature = DescribeCreature(victim);
-		kill.reward = g_reward_rules.Evaluate(kill.creature);
-		kill.creature_name = ToUtf8(victim->DescriptiveNameField());
+		KillSnapshot kill;
+		kill.recipient = *recipient;
+		kill.type = GetWeakReference(victim->ClassField());
+		kill.tag = victim->DinoNameTagField();
+		kill.carnivore = victim->bIsCarnivore()();
+		if (auto* status = victim->MyCharacterStatusComponentField())
+			kill.level = status->BaseCharacterLevelField() + status->ExtraCharacterLevelField();
+
+		const FString& name = victim->DescriptiveNameField();
+		if (!name.IsEmpty())
+		{
+			if (static_cast<size_t>(name.Len()) < kill.display_name.size())
+				std::copy_n(*name, name.Len(), kill.display_name.begin());
+			else
+				kill.long_display_name = name;
+		}
 		return kill;
 	}
 
@@ -364,7 +375,10 @@ namespace
 	void Notify(const PendingKill& kill)
 	{
 		const NotificationSettings& notify = g_reward_rules.GetSettings().notifications;
-		if (!notify.enabled || kill.recipient.controller == nullptr)
+		if (!notify.enabled)
+			return;
+		auto* controller = ArkApi::GetApiUtils().FindPlayerFromSteamId(kill.recipient.player_id);
+		if (!controller)
 			return;
 
 		const std::string text = FormatTemplate(notify.message, {
@@ -379,11 +393,11 @@ namespace
 
 		if (notify.use_chat)
 		{
-			ArkApi::GetApiUtils().SendChatMessage(kill.recipient.controller, FromUtf8(notify.sender), L"{}", wide_text.c_str());
+			ArkApi::GetApiUtils().SendChatMessage(controller, FromUtf8(notify.sender), L"{}", wide_text.c_str());
 		}
 		else
 		{
-			ArkApi::GetApiUtils().SendNotification(kill.recipient.controller, FColorList::Green, notify.text_scale,
+			ArkApi::GetApiUtils().SendNotification(controller, FColorList::Green, notify.text_scale,
 				notify.display_time, nullptr, L"{}", wide_text.c_str());
 		}
 	}
@@ -399,11 +413,44 @@ namespace
 		if (kill.reward.points <= 0)
 			return;
 
-		g_pending.Add(kill.recipient.player_id, kill.reward.points);
+		g_pending.Add(std::to_string(kill.recipient.player_id), kill.reward.points);
 		Notify(kill);
 
 		if (g_reward_rules.GetSettings().payout_interval_seconds == 0)
 			FlushPayouts();
+	}
+
+	void FlushKills()
+	{
+		if (g_kills.empty() || !g_processing_kills.empty())
+			return;
+		g_kills.swap(g_processing_kills);
+		for (auto& captured : g_processing_kills)
+		{
+			try
+			{
+				PendingKill kill;
+				kill.recipient = captured.recipient;
+				UClass* type = captured.type.Get();
+				if (!type)
+					continue;
+				kill.creature = DescribeClass(type);
+				kill.creature.name_tag = captured.tag.ToString().ToString();
+				if (kill.creature.name_tag == "None")
+					kill.creature.name_tag.clear();
+				kill.creature.is_carnivore = captured.carnivore;
+				kill.creature.level = captured.level;
+				kill.reward = g_reward_rules.Evaluate(kill.creature);
+				kill.creature_name = captured.long_display_name.IsEmpty()
+					? ArkApi::Tools::Utf8Encode(captured.display_name.data()) : ToUtf8(captured.long_display_name);
+				CommitKill(kill);
+			}
+			catch (const std::exception& error)
+			{
+				Log::GetLog()->error("Kill reward failed: {}", error.what());
+			}
+		}
+		g_processing_kills.clear();
 	}
 
 	// ------------------------------------------------------------------------------------------
@@ -415,29 +462,18 @@ namespace
 	bool Hook_APrimalDinoCharacter_Die(APrimalDinoCharacter* _this, float KillingDamage, FDamageEvent* DamageEvent,
 		AController* Killer, AActor* DamageCauser)
 	{
-		std::optional<PendingKill> kill;
-
-		try
+		std::optional<KillSnapshot> kill;
+		if (GetCurrentThreadId() == g_game_thread.load())
 		{
-			kill = PrepareKill(_this, Killer, DamageCauser);
-		}
-		catch (const std::exception& exception)
-		{
-			Log::GetLog()->error("Kill check failed: {}", exception.what());
+			try { kill = CaptureKill(_this, Killer, DamageCauser); }
+			catch (const std::exception& error) { Log::GetLog()->error("Kill check failed: {}", error.what()); }
 		}
 
 		const bool died = APrimalDinoCharacter_Die_original(_this, KillingDamage, DamageEvent, Killer, DamageCauser);
-
 		if (died && kill)
 		{
-			try
-			{
-				CommitKill(*kill);
-			}
-			catch (const std::exception& exception)
-			{
-				Log::GetLog()->error("Kill reward failed: {}", exception.what());
-			}
+			try { g_kills.push_back(std::move(*kill)); }
+			catch (const std::exception& error) { Log::GetLog()->error("Could not queue kill reward: {}", error.what()); }
 		}
 
 		return died;
@@ -488,6 +524,9 @@ namespace
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
 	Log::Get().Init(PROJECT_NAME);
+	g_game_thread.store(GetCurrentThreadId());
+	g_kills.reserve(128);
+	g_processing_kills.reserve(128);
 
 	std::string error;
 	if (!ReloadSettings(error))
@@ -504,6 +543,7 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 	ArkApi::GetCommands().AddConsoleCommand(kReloadCommand, &ReloadConsole);
 	ArkApi::GetCommands().AddRconCommand(kReloadCommand, &ReloadRcon);
 	ArkApi::GetCommands().AddOnTimerCallback(kTimerId, &OnTimer);
+	ArkApi::GetCommands().AddOnTickCallback(kKillTick, [](float) { FlushKills(); });
 
 	if (Shop::Resolve().status == Shop::Status::SymbolNotFound)
 		Log::GetLog()->error("ArkShop is loaded but does not export {}; points cannot be paid", Shop::kAddPointsSymbol);
@@ -513,6 +553,7 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
 	ArkApi::GetCommands().RemoveOnTimerCallback(kTimerId);
+	ArkApi::GetCommands().RemoveOnTickCallback(kKillTick);
 	ArkApi::GetCommands().RemoveConsoleCommand(kReloadCommand);
 	ArkApi::GetCommands().RemoveRconCommand(kReloadCommand);
 
@@ -524,6 +565,7 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 
 	// Pay out whatever is still queued so a plugin reload does not cost players their points.
 	g_shop_warning_cooldown = 0;
+	FlushKills();
 	FlushPayouts();
 
 	if (!g_pending.Empty())
