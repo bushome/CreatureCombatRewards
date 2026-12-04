@@ -10,9 +10,11 @@
 
 #include "API/ARK/Ark.h"
 
+#include <atomic>
 #include <fstream>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "RewardLogic.h"
 #include "ShopBridge.h"
@@ -28,6 +30,7 @@ namespace
 	const char* const kHookDie = "APrimalDinoCharacter.Die(float,FDamageEvent&,AController*,AActor*)";
 	const char* const kReloadCommand = "CreatureCombatRewards.Reload";
 	const char* const kTimerId = "CreatureCombatRewards.Payout";
+	std::atomic<DWORD> g_game_thread{0};
 
 	// Player and tribe teams start at 50000; anything below is a wild creature.
 	constexpr int kFirstPlayerTeam = 50000;
@@ -140,8 +143,11 @@ namespace
 			});
 	}
 
+	void DrainNotices();
+
 	void OnTimer()
 	{
+		DrainNotices();
 		if (g_shop_warning_cooldown > 0)
 			--g_shop_warning_cooldown;
 
@@ -160,7 +166,7 @@ namespace
 
 	struct Recipient
 	{
-		AShooterPlayerController* controller = nullptr;
+		TWeakObjectPtr<AShooterPlayerController> controller;
 		std::string eos_id;
 		bool via_tame = false;
 	};
@@ -179,7 +185,7 @@ namespace
 			return std::nullopt;
 
 		Recipient recipient;
-		recipient.controller = controller;
+		recipient.controller = GetWeakReference(controller);
 		recipient.eos_id = AsaApi::IApiUtils::GetEOSIDFromController(controller).ToString();
 		recipient.via_tame = via_tame;
 
@@ -351,7 +357,9 @@ namespace
 	void Notify(const PendingKill& kill)
 	{
 		const NotificationSettings& notify = g_reward_rules.GetSettings().notifications;
-		if (!notify.enabled || kill.recipient.controller == nullptr)
+		auto ref = kill.recipient.controller;
+		auto* controller = ref.Get();
+		if (!notify.enabled || !controller)
 			return;
 
 		const std::string text = FormatTemplate(notify.message, {
@@ -366,11 +374,11 @@ namespace
 
 		if (notify.use_chat)
 		{
-			AsaApi::GetApiUtils().SendChatMessage(kill.recipient.controller, FromUtf8(notify.sender), L"{}", wide_text.c_str());
+			AsaApi::GetApiUtils().SendChatMessage(controller, FromUtf8(notify.sender), L"{}", wide_text.c_str());
 		}
 		else
 		{
-			AsaApi::GetApiUtils().SendNotification(kill.recipient.controller, FColorList::Green, notify.text_scale,
+			AsaApi::GetApiUtils().SendNotification(controller, FColorList::Green, notify.text_scale,
 				notify.display_time, nullptr, L"{}", wide_text.c_str());
 		}
 	}
@@ -378,19 +386,48 @@ namespace
 	/**
 	 * \brief Called once the game has confirmed the creature really died.
 	 */
-	void CommitKill(const PendingKill& kill)
+	constexpr size_t max_notices_per_interval = 128;
+	std::vector<PendingKill> pending_notices;
+	size_t dropped_notices = 0;
+
+	void CommitKill(PendingKill kill)
 	{
-		if (g_reward_rules.GetSettings().log_kills)
-			LogKill(kill);
+		if (kill.reward.points > 0)
+			g_pending.Add(kill.recipient.eos_id, kill.reward.points);
 
-		if (kill.reward.points <= 0)
+		const auto& settings = g_reward_rules.GetSettings();
+		if (!settings.log_kills && !(kill.reward.points > 0 && settings.notifications.enabled))
 			return;
+		if (pending_notices.size() < max_notices_per_interval)
+			pending_notices.push_back(std::move(kill));
+		else
+			++dropped_notices;
+	}
 
-		g_pending.Add(kill.recipient.eos_id, kill.reward.points);
-		Notify(kill);
-
-		if (g_reward_rules.GetSettings().payout_interval_seconds == 0)
-			FlushPayouts();
+	void DrainNotices()
+	{
+		const size_t count = pending_notices.size();
+		for (size_t i = 0; i < count; ++i)
+		{
+			PendingKill kill = std::move(pending_notices[i]);
+			try
+			{
+				if (g_reward_rules.GetSettings().log_kills)
+					LogKill(kill);
+				if (kill.reward.points > 0)
+					Notify(kill);
+			}
+			catch (const std::exception& error)
+			{
+				Log::GetLog()->warn("Kill notification failed: {}", error.what());
+			}
+		}
+		pending_notices.erase(pending_notices.begin(), pending_notices.begin() + count);
+		if (dropped_notices != 0)
+		{
+			Log::GetLog()->warn("Skipped {} kill notices above the per-interval notification budget", dropped_notices);
+			dropped_notices = 0;
+		}
 	}
 
 	// ------------------------------------------------------------------------------------------
@@ -402,6 +439,9 @@ namespace
 	bool Hook_APrimalDinoCharacter_Die(APrimalDinoCharacter* _this, float KillingDamage, FDamageEvent* DamageEvent,
 		AController* Killer, AActor* DamageCauser)
 	{
+		if (g_game_thread.load() != GetCurrentThreadId())
+			return APrimalDinoCharacter_Die_original(_this, KillingDamage, DamageEvent, Killer, DamageCauser);
+
 		std::optional<PendingKill> kill;
 
 		try
@@ -419,7 +459,7 @@ namespace
 		{
 			try
 			{
-				CommitKill(*kill);
+				CommitKill(std::move(*kill));
 			}
 			catch (const std::exception& exception)
 			{
@@ -474,6 +514,10 @@ namespace
 // Called by AsaApi when the plugin is loaded.
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
+	if (g_game_thread.load())
+		return;
+
+	pending_notices.reserve(max_notices_per_interval);
 	Log::Get().Init(PROJECT_NAME);
 
 	std::string error;
@@ -494,11 +538,16 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 
 	if (Shop::Resolve().status == Shop::Status::SymbolNotFound)
 		Log::GetLog()->error("ArkShop is loaded but does not export {}; points cannot be paid", Shop::kAddPointsSymbol);
+	g_game_thread.store(GetCurrentThreadId());
 }
 
 // Called by AsaApi when the plugin is unloaded.
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
+	if (!g_game_thread.exchange(0))
+		return;
+	pending_notices.clear();
+	dropped_notices = 0;
 	AsaApi::GetCommands().RemoveOnTimerCallback(kTimerId);
 	AsaApi::GetCommands().RemoveConsoleCommand(kReloadCommand);
 	AsaApi::GetCommands().RemoveRconCommand(kReloadCommand);
