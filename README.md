@@ -29,7 +29,7 @@ Status: complete. Both versions are tested and running in production. This softw
 | Folder | Game | Server API (submodule) |
 |---|---|---|
 | [`ASA`](ASA/README.md) | ARK: Survival Ascended | [AsaApi](https://github.com/bushome/AsaApi) at `ASA/extern/AsaApi` |
-| [`ASE`](ASE/README.md) | ARK: Survival Evolved | [AseApi, Aquatica build](https://github.com/bushome/AseApi) at `ASE/extern/AseApi` |
+| [`ASE`](ASE/README.md) | ARK: Survival Evolved | [AseApi, Aquatica build](https://github.com/bushome/AseApi-Aquatica) at `ASE/extern/AseApi` |
 
 Each folder is a self-contained Visual Studio solution. Clone with submodules:
 

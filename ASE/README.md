@@ -1,6 +1,6 @@
 # CreatureCombatRewards (ASE)
 
-An [AseApi](https://github.com/bushome/AseApi) plugin for ARK: Survival Evolved servers. Players earn
+An [AseApi](https://github.com/bushome/AseApi-Aquatica) plugin for ARK: Survival Evolved servers. Players earn
 ArkShop points for killing wild creatures. How much a kill pays depends on the **creature type** it falls
 under (for example *Aggressive* or *Threatening*) and the creature's **level**. Passive creatures can be
 excluded so they never pay.
