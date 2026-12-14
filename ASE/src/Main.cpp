@@ -26,6 +26,7 @@
 
 #include "RewardLogic.h"
 #include "ShopBridge.h"
+#include "PluginGuards.h"
 
 #ifndef PROJECT_NAME
 #define PROJECT_NAME "CreatureCombatRewards"
@@ -520,6 +521,32 @@ namespace
 	}
 } // namespace
 
+namespace
+{
+	// Everything registered with the API (PluginGuards.h). Destroying it removes the commands and
+	// callbacks, then disables the hook. g_hook_installed mirrors the hook guard.
+	struct Registrations
+	{
+		PluginGuards::HookGuard die_hook;
+		std::vector<PluginGuards::Registration> commands; // reload command, timer and kill tick
+	};
+	std::unique_ptr<Registrations> g_registrations; // created in Plugin_Init, destroyed in Plugin_Unload
+
+	// Installs a hook the plugin can run without: returns an empty guard if SetHook fails.
+	template <class Detour, class Original>
+	PluginGuards::HookGuard TryHook(const char* name, Detour detour, Original** original)
+	{
+		try
+		{
+			return PluginGuards::HookGuard(name, detour, original);
+		}
+		catch (const std::exception&)
+		{
+			return {};
+		}
+	}
+} // namespace
+
 // Called by ArkApi when the plugin is loaded.
 extern "C" __declspec(dllexport) void Plugin_Init()
 {
@@ -535,15 +562,17 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 		Log::GetLog()->error("No kills will pay out until config.json is fixed and {} is run", kReloadCommand);
 	}
 
-	g_hook_installed = ArkApi::GetHooks().SetHook(kHookDie, reinterpret_cast<LPVOID>(&Hook_APrimalDinoCharacter_Die),
-		&APrimalDinoCharacter_Die_original);
+	g_registrations = std::make_unique<Registrations>();
+	g_registrations->die_hook = TryHook(kHookDie, &Hook_APrimalDinoCharacter_Die, &APrimalDinoCharacter_Die_original);
+	g_hook_installed = g_registrations->die_hook.Installed();
 	if (!g_hook_installed)
 		Log::GetLog()->error("Could not hook {}; kills cannot be detected", kHookDie);
 
-	ArkApi::GetCommands().AddConsoleCommand(kReloadCommand, &ReloadConsole);
-	ArkApi::GetCommands().AddRconCommand(kReloadCommand, &ReloadRcon);
-	ArkApi::GetCommands().AddOnTimerCallback(kTimerId, &OnTimer);
-	ArkApi::GetCommands().AddOnTickCallback(kKillTick, [](float) { FlushKills(); });
+	auto& commands = g_registrations->commands;
+	commands.push_back(PluginGuards::ConsoleCommand(kReloadCommand, &ReloadConsole));
+	commands.push_back(PluginGuards::RconCommand(kReloadCommand, &ReloadRcon));
+	commands.push_back(PluginGuards::TimerCallback(kTimerId, &OnTimer));
+	commands.push_back(PluginGuards::TickCallback(kKillTick, [](float) { FlushKills(); }));
 
 	if (Shop::Resolve().status == Shop::Status::SymbolNotFound)
 		Log::GetLog()->error("ArkShop is loaded but does not export {}; points cannot be paid", Shop::kAddPointsSymbol);
@@ -552,16 +581,8 @@ extern "C" __declspec(dllexport) void Plugin_Init()
 // Called by ArkApi when the plugin is unloaded.
 extern "C" __declspec(dllexport) void Plugin_Unload()
 {
-	ArkApi::GetCommands().RemoveOnTimerCallback(kTimerId);
-	ArkApi::GetCommands().RemoveOnTickCallback(kKillTick);
-	ArkApi::GetCommands().RemoveConsoleCommand(kReloadCommand);
-	ArkApi::GetCommands().RemoveRconCommand(kReloadCommand);
-
-	if (g_hook_installed)
-	{
-		ArkApi::GetHooks().DisableHook(kHookDie, reinterpret_cast<LPVOID>(&Hook_APrimalDinoCharacter_Die));
-		g_hook_installed = false;
-	}
+	g_registrations.reset(); // removes the commands and callbacks, then disables the hook
+	g_hook_installed = false;
 
 	// Pay out whatever is still queued so a plugin reload does not cost players their points.
 	g_shop_warning_cooldown = 0;
