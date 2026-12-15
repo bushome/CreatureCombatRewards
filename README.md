@@ -51,3 +51,5 @@ each folder's README.
 
 Developed with AI assistance (Claude Opus 5.5 and Codex GPT 6.2 Sol). Every change was reviewed and tested on a dedicated test server
 before going live.
+
+Coding conventions and the review and testing process: [bushome/standards](https://github.com/bushome/standards).
