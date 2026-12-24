@@ -497,6 +497,7 @@ namespace
 		{
 			try { kill = CaptureKill(_this, Killer, DamageCauser); }
 			catch (const std::exception& error) { Log::GetLog()->error("Kill check failed: {}", error.what()); }
+			catch (...) { Log::GetLog()->error("Kill check failed: {}", "unknown exception"); }
 		}
 
 		const bool died = APrimalDinoCharacter_Die_original(_this, KillingDamage, DamageEvent, Killer, DamageCauser);
@@ -504,6 +505,7 @@ namespace
 		{
 			try { g_kills.push_back(std::move(*kill)); }
 			catch (const std::exception& error) { Log::GetLog()->error("Could not queue kill reward: {}", error.what()); }
+			catch (...) { Log::GetLog()->error("Could not queue kill reward: {}", "unknown exception"); }
 		}
 
 		return died;

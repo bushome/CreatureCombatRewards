@@ -482,6 +482,10 @@ namespace
 		{
 			Log::GetLog()->error("Kill check failed: {}", exception.what());
 		}
+		catch (...)
+		{
+			Log::GetLog()->error("Kill check failed: {}", "unknown exception");
+		}
 
 		const bool died = APrimalDinoCharacter_Die_original(_this, KillingDamage, DamageEvent, Killer, DamageCauser);
 
@@ -494,6 +498,10 @@ namespace
 			catch (const std::exception& exception)
 			{
 				Log::GetLog()->error("Kill reward failed: {}", exception.what());
+			}
+			catch (...)
+			{
+				Log::GetLog()->error("Kill reward failed: {}", "unknown exception");
 			}
 		}
 
