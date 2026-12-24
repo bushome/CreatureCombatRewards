@@ -9,9 +9,11 @@
 //   logic_tests.exe configs\config.json --shipped
 // configs\config.commented.json holds the same values, so it must pass the same check.
 
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "RewardLogic.h"
 
@@ -319,40 +321,82 @@ static void TestPendingPayouts()
 	pending.Add("ccc", -4);  // ignored
 	CHECK(pending.TotalPoints() == 13);
 
-	// One player's payout fails; the other goes through and the failure stays queued.
-	int paid_a = 0, paid_b = 0, dropped = 0;
-	const auto pay_only_b = [&](const std::string& eos_id, int points)
+	std::vector<std::string> tried;
+	int paid = 0;
+	long long dropped = 0;
+	bool shop_up = true;
+	const auto pay = [&](const std::string& id, int points)
 	{
-		if (eos_id == "bbb") { paid_b += points; return true; }
-		return false;
+		tried.push_back(id);
+		if (!shop_up || id == "refused")
+			return false;
+		paid += points;
+		return true;
 	};
-	const auto on_dropped = [&](const std::string&, int points) { dropped += points; };
-
-	pending.Flush(pay_only_b, on_dropped);
-	CHECK(paid_b == 1);
-	CHECK(pending.TotalPoints() == 12);
-	CHECK(dropped == 0);
-
-	// Points earned while a payout is failing are added to the same entry.
-	pending.Add("aaa", 3);
-	pending.Flush(pay_only_b, on_dropped);
-	CHECK(pending.TotalPoints() == 15);
-	CHECK(dropped == 0);
-
-	// Third failure: given up on, reported once, and removed.
-	pending.Flush(pay_only_b, on_dropped);
-	CHECK(dropped == 15);
-	CHECK(pending.Empty());
+	const auto on_dropped = [&](const std::string&, long long points) { dropped += points; };
 
 	// Normal path: everything is paid exactly once.
-	pending.Add("aaa", 4);
-	pending.Add("aaa", 6);
-	pending.Flush([&](const std::string&, int points) { paid_a += points; return true; }, on_dropped);
-	CHECK(paid_a == 10);
-	CHECK(pending.Empty());
+	CHECK(!pending.Flush(1000, pay, on_dropped));
+	CHECK(paid == 13 && pending.Empty());
+	CHECK(!pending.Flush(1001, pay, on_dropped) && paid == 13);
 
-	pending.Flush([&](const std::string&, int points) { paid_a += points; return true; }, on_dropped);
-	CHECK(paid_a == 10);
+	// The database is down: one try per pause, whoever is waiting, and nothing is lost.
+	shop_up = false;
+	tried.clear();
+	for (int i = 0; i < 20; ++i)
+		pending.Add("p" + std::to_string(i), 10);
+	CHECK(pending.Flush(2000, pay, on_dropped) && tried.size() == 1);
+	CHECK(!pending.Flush(2029, pay, on_dropped) && tried.size() == 1);
+	CHECK(pending.Flush(2030, pay, on_dropped) && tried.size() == 2 && tried[0] != tried[1]);
+	for (int64_t now = 2031; now < 2000 + 3600; ++now)
+		pending.Flush(now, pay, on_dropped);
+	CHECK(tried.size() == 120 && dropped == 0);
+	pending.Add("p0", 5); // earned meanwhile
+
+	// It is back: everybody has their points within the longest wait.
+	shop_up = true;
+	paid = 0;
+	for (int64_t now = 5600; now <= 5600 + PendingPayouts::kLongestWaitSeconds; ++now)
+		pending.Flush(now, pay, on_dropped);
+	CHECK(paid == 205 && dropped == 0 && pending.Empty());
+
+	// One player is refused for good: tried less and less often, given up on after a day. Others are paid.
+	paid = 0;
+	tried.clear();
+	pending.Add("refused", 7);
+	int others = 0;
+	for (int64_t now = 100000; now <= 100000 + PendingPayouts::kGiveUpSeconds + 600; ++now)
+	{
+		if (now % 1000 == 0)
+		{
+			pending.Add("other", 1);
+			++others;
+		}
+		pending.Flush(now, pay, on_dropped);
+	}
+	CHECK(paid == others && dropped == 7 && pending.Empty());
+	CHECK(std::count(tried.begin(), tried.end(), "refused") < 300);
+
+	// Unloading: waits do not matter, and a few refusals end it.
+	shop_up = false;
+	tried.clear();
+	for (int i = 0; i < 10; ++i)
+		pending.Add("p" + std::to_string(i), 10);
+	pending.Flush(300000, pay, on_dropped);
+	tried.clear();
+	pending.FlushFinal(pay);
+	CHECK(tried.size() == 3 && pending.Entries().size() == 10);
+	shop_up = true;
+	paid = 0;
+	pending.FlushFinal(pay);
+	CHECK(paid == 100 && pending.Empty());
+
+	// More than one payment can carry.
+	pending.Add("rich", 2147483647);
+	pending.Add("rich", 10);
+	long long total = 0;
+	pending.Flush(400000, [&](const std::string&, int points) { total += points; return true; }, on_dropped);
+	CHECK(total == 2147483657LL && pending.Empty());
 }
 
 // Checks the config.json that ships with the plugin (or whichever file is passed in).

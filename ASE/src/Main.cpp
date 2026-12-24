@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <fstream>
 #include <unordered_map>
 #include <optional>
@@ -51,6 +52,7 @@ namespace
 	PendingPayouts g_pending;
 	int g_seconds_since_payout = 0;
 	int g_shop_warning_cooldown = 0;
+	bool g_payouts_refused = false; // ArkShop refused one since the queue was last empty
 	bool g_hook_installed = false;
 	std::atomic<DWORD> g_game_thread{0};
 	void FlushKills();
@@ -123,7 +125,13 @@ namespace
 	// Payouts
 	// ------------------------------------------------------------------------------------------
 
-	void FlushPayouts()
+	int64_t SteadySeconds()
+	{
+		return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+	}
+
+	// last: the plugin is unloading, so waits are ignored and what stays unpaid is logged per player.
+	void FlushPayouts(bool last = false)
 	{
 		if (g_pending.Empty())
 			return;
@@ -144,16 +152,37 @@ namespace
 			return;
 		}
 
-		g_pending.Flush(
-			[&shop](const std::string& player_id, int points)
+		const auto pay = [&shop](const std::string& player_id, int points)
+		{
+			// Queue keys are decimal Steam IDs (see MakeRecipient).
+			return shop.add_points(points, std::stoull(player_id));
+		};
+		if (last)
+		{
+			g_pending.FlushFinal(pay);
+			return;
+		}
+
+		const bool refused = g_pending.Flush(SteadySeconds(), pay,
+			[](const std::string& player_id, long long points)
 			{
-				// Queue keys are decimal Steam IDs (see MakeRecipient).
-				return shop.add_points(points, std::stoull(player_id));
-			},
-			[](const std::string& player_id, int points)
-			{
-				Log::GetLog()->error("Gave up paying {} point(s) to {}: ArkShop refused the payout repeatedly", points, player_id);
+				Log::GetLog()->error("Gave up paying {} point(s) to {}: ArkShop refused them for a day", points, player_id);
 			});
+		if (refused)
+		{
+			g_payouts_refused = true;
+			if (g_shop_warning_cooldown <= 0)
+			{
+				g_shop_warning_cooldown = kShopWarningInterval;
+				Log::GetLog()->warn("ArkShop refused a payout (is its database reachable?); {} point(s) are waiting and will be tried again",
+					g_pending.TotalPoints());
+			}
+		}
+		else if (g_payouts_refused && g_pending.Empty())
+		{
+			g_payouts_refused = false;
+			Log::GetLog()->info("All waiting points are paid");
+		}
 	}
 
 	void OnTimer()
@@ -587,8 +616,12 @@ extern "C" __declspec(dllexport) void Plugin_Unload()
 	// Pay out whatever is still queued so a plugin reload does not cost players their points.
 	g_shop_warning_cooldown = 0;
 	FlushKills();
-	FlushPayouts();
+	FlushPayouts(true);
 
 	if (!g_pending.Empty())
-		Log::GetLog()->warn("{} point(s) were still unpaid when the plugin unloaded", g_pending.TotalPoints());
+	{
+		Log::GetLog()->warn("{} point(s) were still unpaid when the plugin unloaded:", g_pending.TotalPoints());
+		for (const auto& [player_id, entry] : g_pending.Entries())
+			Log::GetLog()->warn("  {} point(s) to {}", entry.points, player_id);
+	}
 }

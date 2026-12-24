@@ -104,7 +104,11 @@ the notes on the server.
 Batching payouts keeps a busy fight from becoming dozens of database writes and chat lines, because
 ArkShop writes to its database and sends its own "you received points" chat message on every payout.
 The trade-off: points still queued when a server crashes or is killed are lost (at most one interval's
-worth). A normal plugin unload pays them first.
+worth). A normal plugin unload pays them first, and logs who is still owed how much if it can't.
+
+When ArkShop refuses a payout, usually because its database is down, the points wait and are tried again,
+at most one try every 30 seconds, until ArkShop takes them. After a day of refusals for the same player they are
+given up on, with a log line. Waiting points are kept in memory, so a server restart during the outage loses them.
 
 ### Notifications
 

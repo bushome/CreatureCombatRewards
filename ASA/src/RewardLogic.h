@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -702,14 +703,25 @@ namespace CombatRewards
 	/**
 	 * \brief Points earned but not yet handed to ArkShop, per player. Batching keeps one busy fight
 	 * from turning into dozens of database writes and chat lines.
+	 *
+	 * ArkShop also refuses while its database is down, and then each call can hold up the game thread
+	 * until it times out. So the first refusal ends a flush and pauses the queue, the refused player
+	 * waits longer each time, and points are given up on only after a day.
 	 */
 	class PendingPayouts
 	{
 	public:
+		static constexpr int64_t kPauseSeconds = 30;             // no payouts at all after a refusal
+		static constexpr int64_t kLongestWaitSeconds = 300;      // per player: 60, 120, 240, 300, 300, ...
+		static constexpr int64_t kGiveUpSeconds = 24 * 60 * 60;  // since the player's first refusal
+		static constexpr int kFinalRefusals = 3;                 // FlushFinal stops after this many
+
 		struct Entry
 		{
 			long long points = 0;
-			int failed_attempts = 0;
+			int64_t wait = 0;              // the current wait; 0 = not refused since the last payout
+			int64_t retry_at = 0;
+			int64_t first_refused_at = 0;
 		};
 
 		void Add(const std::string& eos_id, int points)
@@ -732,35 +744,83 @@ namespace CombatRewards
 			return total;
 		}
 
+		const std::unordered_map<std::string, Entry>& Entries() const
+		{
+			return entries_;
+		}
+
 		/**
-		 * \brief Tries to pay every pending entry. `pay(eos_id, points)` returns true on success.
-		 * Entries that fail stay queued and are dropped after `max_attempts` failures;
-		 * `dropped(eos_id, points)` is called for each one that is given up on.
+		 * \brief Pays the entries that are due. `now` is in seconds, from a clock that never goes back.
+		 * `pay(eos_id, points)` returns true on success; `dropped(eos_id, points)` is called for an entry
+		 * that is given up on. Returns true when a payout was refused.
 		 */
 		template <typename PayFn, typename DroppedFn>
-		void Flush(PayFn&& pay, DroppedFn&& dropped, int max_attempts = 3)
+		bool Flush(int64_t now, PayFn&& pay, DroppedFn&& dropped)
 		{
+			if (now < paused_until_)
+				return false;
 			for (auto it = entries_.begin(); it != entries_.end();)
 			{
-				const long long clamped = it->second.points > kIntMax ? kIntMax : it->second.points;
-				if (pay(it->first, static_cast<int>(clamped)))
+				Entry& entry = it->second;
+				if (now < entry.retry_at)
 				{
-					it = entries_.erase(it);
+					++it;
 					continue;
 				}
-
-				if (++it->second.failed_attempts >= max_attempts)
-				{
-					dropped(it->first, static_cast<int>(clamped));
-					it = entries_.erase(it);
+				if (Pay(it, pay))
 					continue;
-				}
 
-				++it;
+				paused_until_ = now + kPauseSeconds;
+				if (entry.wait == 0)
+					entry.first_refused_at = now;
+				if (now - entry.first_refused_at >= kGiveUpSeconds)
+				{
+					dropped(it->first, entry.points);
+					entries_.erase(it);
+					return true;
+				}
+				entry.wait = entry.wait == 0 ? 2 * kPauseSeconds : (std::min)(entry.wait * 2, kLongestWaitSeconds);
+				entry.retry_at = now + entry.wait;
+				return true;
+			}
+			return false;
+		}
+
+		// The last chance before the plugin unloads: every entry, whatever its wait, until ArkShop has
+		// refused a few. What is left stays in Entries().
+		template <typename PayFn>
+		void FlushFinal(PayFn&& pay)
+		{
+			int refused = 0;
+			for (auto it = entries_.begin(); it != entries_.end() && refused < kFinalRefusals;)
+			{
+				if (!Pay(it, pay))
+				{
+					++refused;
+					++it;
+				}
 			}
 		}
 
 	private:
+		using Iterator = std::unordered_map<std::string, Entry>::iterator;
+
+		// Pays one entry. On success it is removed and `it` moves to the next one.
+		template <typename PayFn>
+		bool Pay(Iterator& it, PayFn& pay)
+		{
+			const int amount = static_cast<int>((std::min)(it->second.points, static_cast<long long>(kIntMax)));
+			if (!pay(it->first, amount))
+				return false;
+			it->second.points -= amount;
+			if (it->second.points > 0)
+				return true; // more than one payment can carry; the rest follows
+			it = entries_.erase(it);
+			return true;
+		}
+
 		std::unordered_map<std::string, Entry> entries_;
+		int64_t paused_until_ = 0;
 	};
+
 } // namespace CombatRewards
