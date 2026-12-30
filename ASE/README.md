@@ -63,7 +63,7 @@ git add extern\AseApi
 - Hot reload uses the `.ArkApi` file extension.
 - `src\RewardLogic.h` and the tests are the same as the ASA build; keep them in sync. The configs match ASA
   apart from `Excluded`, which also carries the ASE mod creatures (BetterDinos, NoUntameables,
-  AdditionalAberrantDinos) from the old KillRewards blacklist, written as full blueprint paths.
+  AdditionalAberrantDinos) written as full blueprint paths.
 
 ## Install
 

@@ -255,7 +255,7 @@
     "Bee_Queen_Character_BP",      // Giant Queen Bee
 
     // ASE server mods (BetterDinos, NoUntameables, AdditionalAberrantDinos) and a few vanilla
-    // creatures, carried over from the old KillRewards DinoBlacklist. Written as full blueprint paths,
+    // creatures. Written as full blueprint paths,
     // so each entry matches only that exact blueprint. This matters where a mod reuses a vanilla
     // class name (BetterDinos' Compy and Aberrant Manta): the vanilla creature is not affected.
     "Blueprint'/Game/Mods/BetterDinosTest/Leech/BDLeech_Character.BDLeech_Character'",
